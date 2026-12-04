@@ -5,7 +5,8 @@ import { diferenciaEnDias, proximoVencimiento, toISODate } from '../utils/fecha'
 import { ahoraEnArgentina } from '../utils/ahoraArgentina'
 import { PLANES_DISPONIBLES, normalizarPlanes, planesDeCreditos, tienePlanDeVencimiento } from '../utils/planes'
 import { resolverDisciplinaId } from '../utils/creditosPwa'
-import { resolverUserIdPorDni, esperarCuentaPwa } from '../utils/fichaSocioPwa'
+import { resolverUserIdPorDni, buscarCuentaPwaPorDni, esperarCuentaPwa } from '../utils/fichaSocioPwa'
+import { cambiarDniConCuenta, textoConfirmarCambioDni, textoDniCambiado } from '../utils/cambioDni'
 import {
   avisoSinCuenta,
   detalleDelCobro,
@@ -140,6 +141,35 @@ function NuevoSocioModal({
   // destildadas en esta sesión de edición, sin tocar nada todavía (eso
   // pasa recién al confirmar y guardar, ver handleSubmit).
   const [disciplinasDestildadas, setDisciplinasDestildadas] = useState(() => new Set())
+  // Tanda CD -- cambiar el DNI de un socio con cuenta en la app. `cuentaActual`:
+  // undefined = todavía no se buscó, null = no se pudo saber, false = sin
+  // cuenta, string = id de la cuenta. Se busca recién cuando Seba toca el DNI
+  // (solo para mostrar la casilla de la clave); al guardar se vuelve a buscar.
+  const [cuentaActual, setCuentaActual] = useState(undefined)
+  const [reiniciarClave, setReiniciarClave] = useState(true)
+  // Después de cambiar el DNI: { texto, aviso } que se muestra adentro del
+  // modal hasta que Seba aprieta "Entendido".
+  const [confirmacionDni, setConfirmacionDni] = useState(null)
+  const dniOriginalFicha = (socio?.dni ?? '').trim()
+  const dniCambiaEnForm = esEdicion && form.dni.trim() !== dniOriginalFicha
+  const puedeTenerCuenta = esEdicion && DNI_REGEX.test(dniOriginalFicha)
+
+  useEffect(() => {
+    if (!puedeTenerCuenta || !dniCambiaEnForm || cuentaActual !== undefined) return
+    let vigente = true
+    buscarCuentaPwaPorDni(dniOriginalFicha)
+      .then((id) => {
+        if (vigente) setCuentaActual(id || false)
+      })
+      .catch(() => {
+        if (vigente) setCuentaActual(null)
+      })
+    return () => {
+      vigente = false
+    }
+  }, [puedeTenerCuenta, dniCambiaEnForm, dniOriginalFicha, cuentaActual])
+
+  const mostrarCasillaClave = puedeTenerCuenta && dniCambiaEnForm && (typeof cuentaActual === 'string' || cuentaActual === null)
 
   // Filas para los checkboxes en modo edición -- una por disciplina de
   // créditos del catálogo activo (más cualquiera con crédito activo real
@@ -332,16 +362,36 @@ function NuevoSocioModal({
     setError(null)
     setSocioDuplicado(null)
 
-    // DNI-C -- la base no deja cambiarle el DNI a un socio que ya tiene cuenta
-    // (validar_dni_socio). Se pregunta ANTES de tocar nada para no dejar un
-    // guardado a medias (ej. una disciplina ya sacada abajo y el DNI
-    // rechazado después). Si esta consulta falla, la base lo frena igual.
+    // Tanda CD -- cambiarle el DNI a un socio que YA tiene cuenta en la app.
+    // La base no deja hacerlo con un UPDATE común (DNI-C, validar_dni_socio):
+    // lo hace la Edge Function admin-cambiar-dni (login, cuenta y ficha, o
+    // nada). Va PRIMERO, antes de tocar cualquier otra cosa: si falla, no se
+    // guarda nada de nada. Búsqueda estricta: si no se puede saber si tiene
+    // cuenta, no se sigue (no se confunde "error" con "sin cuenta").
+    let cambioDniHecho = null
     if (esEdicion && dniCambio && dniOriginal !== '') {
-      const cuentaActual = await resolverUserIdPorDni(socio.dni)
-      if (cuentaActual) {
-        setError(TEXTO_DNI_CON_CUENTA)
+      let cuentaId
+      try {
+        cuentaId = await buscarCuentaPwaPorDni(socio.dni)
+      } catch (err) {
+        console.error('No se pudo buscar la cuenta del socio antes de cambiarle el DNI:', err)
+        setError('No se pudo verificar si el socio tiene cuenta en la app. Revisá la conexión e intentá nuevamente.')
         setGuardando(false)
         return
+      }
+      if (cuentaId) {
+        const nombreCompleto = `${socio.nombre ?? ''} ${socio.apellido ?? ''}`.trim()
+        if (!window.confirm(textoConfirmarCambioDni(nombreCompleto))) {
+          setGuardando(false)
+          return
+        }
+        const resultadoCambio = await cambiarDniConCuenta({ socioId: socio.id, dniNuevo, reiniciarClave })
+        if (!resultadoCambio.ok) {
+          setError(resultadoCambio.error)
+          setGuardando(false)
+          return
+        }
+        cambioDniHecho = { userId: cuentaId, ...resultadoCambio }
       }
     }
 
@@ -350,8 +400,9 @@ function NuevoSocioModal({
     // disciplina que en realidad no se pudo sacar de user_credits.
     if (disciplinasARemover.length > 0) {
       // La cuenta está vinculada al DNI que el socio tiene HOY (el nuevo todavía
-      // no se guardó).
-      const userId = await resolverUserIdPorDni(socio.dni)
+      // no se guardó). Si recién se le cambió el DNI (Tanda CD), es la misma
+      // cuenta de siempre: se usa ese id.
+      const userId = cambioDniHecho?.userId ?? (await resolverUserIdPorDni(socio.dni))
       if (!userId) {
         setError('Este socio todavía no tiene cuenta en la app -- no se le puede sacar ninguna disciplina desde acá.')
         setGuardando(false)
@@ -369,7 +420,9 @@ function NuevoSocioModal({
         })
         if (errorQuitar) {
           console.error('Error al sacar disciplina (admin_quitar_disciplina_socio):', errorQuitar)
-          setError(`No se pudo sacarle ${fila.disciplina} a ${socio.nombre}. Intentá nuevamente.`)
+          setError(
+            `${cambioDniHecho ? `El DNI ya se cambió (entra con ${dniNuevo}), pero no` : 'No'} se pudo sacarle ${fila.disciplina} a ${socio.nombre}. Intentá nuevamente.`,
+          )
           setGuardando(false)
           return
         }
@@ -387,7 +440,8 @@ function NuevoSocioModal({
       const cambios = {
         nombre: form.nombre,
         apellido: form.apellido,
-        ...(dniCambio ? { dni: dniNuevo } : {}),
+        // Si el DNI ya lo cambió admin-cambiar-dni (Tanda CD), no se manda otra vez.
+        ...(dniCambio && !cambioDniHecho ? { dni: dniNuevo } : {}),
         email: form.email,
         telefono: form.telefono,
         // FIX (checkboxes "reflejan la realidad") -- ya no es form.planes
@@ -456,7 +510,10 @@ function NuevoSocioModal({
       // ficha en lugar de tener que buscarlo a mano en la tabla.
       const detalle = resultado.error?.message ?? ''
       const existente = detalle.includes('socios_dni_key') ? onBuscarSocioPorDni?.(dniNuevo) : null
-      if (detalle === TEXTO_DNI_CON_CUENTA) {
+      if (cambioDniHecho) {
+        // Tanda CD: el DNI ya quedó cambiado; lo que no se guardó es el resto.
+        setError(`El DNI ya se cambió (entra con ${dniNuevo}), pero no se pudieron guardar los otros cambios de la ficha. Intentá nuevamente.`)
+      } else if (detalle === TEXTO_DNI_CON_CUENTA) {
         // DNI-C: la base rechazó el cambio de DNI (el socio ya tiene cuenta).
         // Se muestra tal cual.
         setError(TEXTO_DNI_CON_CUENTA)
@@ -583,7 +640,9 @@ function NuevoSocioModal({
     // on_socio_dni_upsert pide la cuenta de la app en segundo plano. Se espera
     // a que exista antes de cerrar, así Seba puede cargarle el pack enseguida
     // sin que Créditos le diga que no tiene cuenta.
-    if (esEdicion && dniCambio) {
+    // (Tanda CD: si el DNI lo cambió admin-cambiar-dni, la cuenta es la misma
+    // de siempre y ya tiene el DNI nuevo: no hay nada que esperar.)
+    if (esEdicion && dniCambio && !cambioDniHecho) {
       setEsperandoCuenta(true)
       const userId = await esperarCuentaPwa(dniNuevo, esperaCuenta)
       setEsperandoCuenta(false)
@@ -591,8 +650,80 @@ function NuevoSocioModal({
     }
 
     setGuardando(false)
+
+    // Tanda CD: el modal NO se cierra. Muestra adentro qué decirle al socio
+    // (y el aviso si la clave no se pudo reiniciar) hasta que Seba aprieta
+    // "Entendido"; recién ahí se cierra y se recarga la tabla. El DNI nuevo es
+    // el que la función dice que guardó (si no lo manda, el que se le mandó:
+    // form.dni sin espacios y ya validado, solo dígitos).
+    if (cambioDniHecho) {
+      setConfirmacionDni({
+        texto: textoDniCambiado({
+          dniViejo: dniOriginal,
+          dniNuevo: cambioDniHecho.dniNuevo ?? dniNuevo,
+          claveReiniciada: cambioDniHecho.claveReiniciada,
+        }),
+        aviso: cambioDniHecho.aviso ?? null,
+      })
+      return
+    }
+
     onSaved(socioAUnificar ? '¡Usuario unificado con éxito!' : undefined)
     onClose()
+  }
+
+  // Tanda CD: "Entendido" (o la X) después de cambiar el DNI.
+  const handleEntendido = () => {
+    onSaved()
+    onClose()
+  }
+
+  if (confirmacionDni) {
+    return (
+      <div className="fixed inset-0 z-50 overflow-y-auto bg-black/60 p-4">
+        <div className="mx-auto my-6 w-full max-w-lg rounded-xl bg-greenfit-card p-5 shadow-xl sm:p-6">
+          <div className="mb-5 flex items-center justify-between">
+            <h2 className="text-lg font-semibold text-white">Editar Socio</h2>
+            <button
+              type="button"
+              onClick={handleEntendido}
+              aria-label="Cerrar"
+              className="flex h-10 w-10 items-center justify-center rounded-lg text-gray-400 transition-colors hover:bg-white/5 hover:text-white"
+            >
+              <X className="h-5 w-5" />
+            </button>
+          </div>
+
+          <div className="flex flex-col gap-3">
+            <p
+              role="status"
+              className="rounded-lg border border-greenfit-primary/30 bg-greenfit-primary/10 p-4 text-base text-white"
+            >
+              {confirmacionDni.texto}
+            </p>
+            {confirmacionDni.aviso && (
+              <p
+                role="alert"
+                className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-300"
+              >
+                {confirmacionDni.aviso}
+              </p>
+            )}
+          </div>
+
+          <div className="mt-5 flex justify-end">
+            <button
+              type="button"
+              onClick={handleEntendido}
+              autoFocus
+              className="flex min-h-[44px] items-center justify-center rounded-lg bg-greenfit-primary px-4 py-2 text-sm font-semibold text-greenfit-dark transition-opacity hover:opacity-90"
+            >
+              Entendido
+            </button>
+          </div>
+        </div>
+      </div>
+    )
   }
 
   return (
@@ -659,6 +790,18 @@ function NuevoSocioModal({
               onChange={handleChange('dni')}
               className="rounded-lg border border-white/10 bg-greenfit-dark px-3 py-2.5 text-sm text-white outline-none focus:border-greenfit-primary"
             />
+            {mostrarCasillaClave && (
+              // Tanda CD: el socio tiene cuenta en la app; al guardar cambia su usuario.
+              <label className="mt-1 flex items-center gap-2 text-xs text-gray-300">
+                <input
+                  type="checkbox"
+                  checked={reiniciarClave}
+                  onChange={(event) => setReiniciarClave(event.target.checked)}
+                  className="h-4 w-4 accent-greenfit-primary"
+                />
+                Reiniciar la clave al DNI nuevo
+              </label>
+            )}
           </div>
 
           <div className="flex flex-col gap-1.5">

@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 
 vi.mock('../../lib/supabaseClient', () => ({
-  supabase: { from: vi.fn(), rpc: vi.fn() },
+  supabase: { from: vi.fn(), rpc: vi.fn(), functions: { invoke: vi.fn() } },
 }))
 
 import { supabase } from '../../lib/supabaseClient'
@@ -501,8 +501,10 @@ describe('NuevoSocioModal -- alta sin cuenta en la app (T5)', () => {
 
 // Caso Florencia Carrascosa (socio 473) -- Editar Socio exigía DNI válido
 // SIEMPRE: a ninguno de los ~670 socios históricos sin DNI se le podía editar
-// nada. Ahora: el DNI se exige y se manda solo si cambió (nunca ''), y si el
-// socio ya tiene cuenta no se le puede cambiar (DNI-C, mensaje tal cual).
+// nada. Ahora: el DNI se exige y se manda solo si cambió (nunca ''). Si el
+// socio ya tiene cuenta, desde la Tanda CD se cambia con admin-cambiar-dni
+// (confirmación, login + cuenta + ficha, casilla para reiniciar la clave); el
+// rechazo de DNI-C de la base queda como red de seguridad.
 describe('NuevoSocioModal -- edición: DNI solo si cambió, cuenta nueva y DNI con cuenta (caso Florencia)', () => {
   const TEXTO_DNI_CON_CUENTA = 'Este socio ya tiene cuenta en la app. Para corregir el DNI avisale a Facundo.'
   const ESPERA_CORTA = { intentos: 3, esperaMs: 1 }
@@ -521,7 +523,9 @@ describe('NuevoSocioModal -- edición: DNI solo si cambió, cuenta nueva y DNI c
   // `cuentas`: dni -> user id (lo que encuentra la búsqueda en profiles).
   // `cuentaAlGuardar`: dni cuya cuenta "aparece" después del UPDATE, recién en
   // la 2da consulta (como la crea on_socio_dni_upsert, en segundo plano).
-  function mockearBase({ cuentas = {}, cuentaAlGuardar = null, errorUpdate = null } = {}) {
+  // `errorBusqueda`: la búsqueda en profiles da error (red/RLS).
+  // Devuelve `cuentasVivas` para que un caso pueda "mover" la cuenta de DNI.
+  function mockearBase({ cuentas = {}, cuentaAlGuardar = null, errorUpdate = null, errorBusqueda = null } = {}) {
     cambiosEnviados = null
     const cuentasVivas = { ...cuentas }
     let consultasCuentaNueva = 0
@@ -545,6 +549,7 @@ describe('NuevoSocioModal -- edición: DNI solo si cambió, cuenta nueva y DNI c
           select: () => ({
             eq: (_col, valor) => ({
               maybeSingle: () => {
+                if (errorBusqueda) return Promise.resolve({ data: null, error: errorBusqueda })
                 if (!errorUpdate && cambiosEnviados && valor === cuentaAlGuardar) {
                   consultasCuentaNueva += 1
                   if (consultasCuentaNueva >= 2) cuentasVivas[valor] = 'u-nueva'
@@ -557,6 +562,7 @@ describe('NuevoSocioModal -- edición: DNI solo si cambió, cuenta nueva y DNI c
       }
       throw new Error(`tabla no mockeada: ${tabla}`)
     })
+    return cuentasVivas
   }
 
   beforeEach(() => {
@@ -638,16 +644,252 @@ describe('NuevoSocioModal -- edición: DNI solo si cambió, cuenta nueva y DNI c
     expect(window.alert).toHaveBeenCalledWith('Los datos del socio se guardaron. No se pudo crear la cuenta de la app. Avisale a Facundo.')
   })
 
-  it('DNI-C: cambiarle el DNI a un socio CON cuenta -- muestra el mensaje tal cual y no guarda nada', async () => {
-    mockearBase({ cuentas: { 44537978: 'u-facundo' } })
+  // ── Tanda CD: cambiarle el DNI a un socio CON cuenta (antes: mensaje rojo de DNI-C) ──
+  const CONFIRMAR_FLOR = 'Vas a cambiar el usuario de la app de Florencia Carrascosa. Va a entrar con el DNI nuevo.'
+  const DNI_OCUPADO = 'Ese DNI ya tiene una cuenta. Avisale a Facundo.'
+
+  // La función "mueve" la cuenta al DNI nuevo, como en la base de verdad.
+  function mockearCambioOk(cuentasVivas, data = { ok: true, dniNuevo: '44537979', claveReiniciada: true }) {
+    supabase.functions.invoke.mockImplementation(async () => {
+      delete cuentasVivas['44537978']
+      cuentasVivas['44537979'] = 'u-flor'
+      return { data, error: null }
+    })
+  }
+
+  it('Tanda CD: al tocar el DNI de un socio con cuenta aparece "Reiniciar la clave al DNI nuevo", tildada', async () => {
+    mockearBase({ cuentas: { 44537978: 'u-flor' } })
+    render(<NuevoSocioModal socio={{ ...socioBase, dni: '44537978' }} onClose={vi.fn()} onSaved={vi.fn()} esperaCuenta={ESPERA_CORTA} />)
+    expect(screen.queryByLabelText('Reiniciar la clave al DNI nuevo')).toBeNull()
+
+    fireEvent.change(screen.getByLabelText('DNI'), { target: { value: '44537979' } })
+    const casilla = await screen.findByLabelText('Reiniciar la clave al DNI nuevo')
+    expect(casilla.checked).toBe(true)
+    // El campo sigue editable y no hay mensaje rojo.
+    expect(screen.getByLabelText('DNI').disabled).toBe(false)
+    expect(screen.queryByText(TEXTO_DNI_CON_CUENTA)).toBeNull()
+  })
+
+  it('Tanda CD: socio SIN cuenta -- no aparece la casilla de la clave', async () => {
+    mockearBase()
+    render(<NuevoSocioModal socio={{ ...socioBase, dni: '30111222' }} onClose={vi.fn()} onSaved={vi.fn()} esperaCuenta={ESPERA_CORTA} />)
+    fireEvent.change(screen.getByLabelText('DNI'), { target: { value: '30111223' } })
+    await waitFor(() => expect(supabase.from).toHaveBeenCalledWith('profiles'))
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    expect(screen.queryByLabelText('Reiniciar la clave al DNI nuevo')).toBeNull()
+  })
+
+  it('Tanda CD: al guardar pide confirmación con el texto exacto; si cancela, no cambia ni guarda nada', async () => {
+    mockearBase({ cuentas: { 44537978: 'u-flor' } })
+    vi.spyOn(window, 'confirm').mockReturnValue(false)
     const onSaved = vi.fn()
     render(<NuevoSocioModal socio={{ ...socioBase, dni: '44537978' }} onClose={vi.fn()} onSaved={onSaved} esperaCuenta={ESPERA_CORTA} />)
     fireEvent.change(screen.getByLabelText('DNI'), { target: { value: '44537979' } })
     fireEvent.click(screen.getByRole('button', { name: 'Guardar' }))
 
-    expect(await screen.findByText(TEXTO_DNI_CON_CUENTA)).toBeTruthy()
+    await waitFor(() => expect(window.confirm).toHaveBeenCalledWith(CONFIRMAR_FLOR))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Guardar' }).disabled).toBe(false))
+    expect(supabase.functions.invoke).not.toHaveBeenCalled()
     expect(cambiosEnviados).toBeNull()
     expect(onSaved).not.toHaveBeenCalled()
+  })
+
+  it('Tanda CD: confirma -- llama a admin-cambiar-dni PRIMERO, guarda la ficha SIN dni, sincroniza el teléfono y muestra la confirmación ADENTRO del modal', async () => {
+    const cuentasVivas = mockearBase({ cuentas: { 44537978: 'u-flor' } })
+    mockearCambioOk(cuentasVivas)
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const onSaved = vi.fn()
+    const onClose = vi.fn()
+    render(<NuevoSocioModal socio={{ ...socioBase, dni: '44537978' }} onClose={onClose} onSaved={onSaved} esperaCuenta={ESPERA_CORTA} />)
+    fireEvent.change(screen.getByLabelText('DNI'), { target: { value: ' 44537979 ' } })
+    fireEvent.change(screen.getByLabelText('Teléfono'), { target: { value: '2619999999' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar' }))
+
+    expect(
+      await screen.findByText('✓ DNI cambiado de 44537978 a 44537979. Avisale al socio: entra con DNI 44537979 y clave 44537979.'),
+    ).toBeTruthy()
+    expect(window.confirm).toHaveBeenCalledWith(CONFIRMAR_FLOR)
+    expect(supabase.functions.invoke).toHaveBeenCalledWith('admin-cambiar-dni', {
+      body: { socioId: 473, dniNuevo: '44537979', reiniciarClave: true },
+    })
+    expect(cambiosEnviados).toMatchObject({ telefono: '2619999999' })
+    expect('dni' in cambiosEnviados).toBe(false)
+    expect(supabase.rpc).toHaveBeenCalledWith('sincronizar_telefono_a_profile', { p_dni: '44537979', p_telefono: '2619999999' })
+    expect(window.alert).not.toHaveBeenCalled()
+    expect(screen.queryByText(/Creando la cuenta en la app/)).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    // El modal NO se cierra ni recarga la tabla hasta "Entendido".
+    expect(onSaved).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+    expect(screen.queryByRole('button', { name: 'Guardar' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Entendido' }))
+    expect(onSaved).toHaveBeenCalledTimes(1)
+    expect(onSaved).toHaveBeenCalledWith() // sin mensaje: solo recarga la tabla
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('Tanda CD: el cartel muestra el DNI que devuelve la función (el que quedó guardado)', async () => {
+    const cuentasVivas = mockearBase({ cuentas: { 44537978: 'u-flor' } })
+    // Caso de laboratorio: la función contesta con otro DNI para ver de dónde lo saca el cartel.
+    mockearCambioOk(cuentasVivas, { ok: true, dniNuevo: '44537980', claveReiniciada: true })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    render(<NuevoSocioModal socio={{ ...socioBase, dni: '44537978' }} onClose={vi.fn()} onSaved={vi.fn()} esperaCuenta={ESPERA_CORTA} />)
+    fireEvent.change(screen.getByLabelText('DNI'), { target: { value: '44537979' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar' }))
+
+    expect(
+      await screen.findByText('✓ DNI cambiado de 44537978 a 44537980. Avisale al socio: entra con DNI 44537980 y clave 44537980.'),
+    ).toBeTruthy()
+  })
+
+  it('Tanda CD: DNI nuevo con puntos -- se frena antes, no se llama a la función ni se guarda nada', async () => {
+    mockearBase({ cuentas: { 44537978: 'u-flor' } })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const onSaved = vi.fn()
+    render(<NuevoSocioModal socio={{ ...socioBase, dni: '44537978' }} onClose={vi.fn()} onSaved={onSaved} esperaCuenta={ESPERA_CORTA} />)
+    fireEvent.change(screen.getByLabelText('DNI'), { target: { value: '44.537.979' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar' }))
+
+    expect(await screen.findByText(/DNI tiene que tener entre 6 y 10 dígitos/)).toBeTruthy()
+    expect(window.confirm).not.toHaveBeenCalled()
+    expect(supabase.functions.invoke).not.toHaveBeenCalled()
+    expect(cambiosEnviados).toBeNull()
+    expect(onSaved).not.toHaveBeenCalled()
+  })
+
+  it('Tanda CD: después del cambio, la X hace lo mismo que "Entendido" (cierra y recarga la tabla)', async () => {
+    const cuentasVivas = mockearBase({ cuentas: { 44537978: 'u-flor' } })
+    mockearCambioOk(cuentasVivas)
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const onSaved = vi.fn()
+    const onClose = vi.fn()
+    render(<NuevoSocioModal socio={{ ...socioBase, dni: '44537978' }} onClose={onClose} onSaved={onSaved} esperaCuenta={ESPERA_CORTA} />)
+    fireEvent.change(screen.getByLabelText('DNI'), { target: { value: '44537979' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar' }))
+
+    await screen.findByRole('button', { name: 'Entendido' })
+    expect(onSaved).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Cerrar' }))
+    expect(onSaved).toHaveBeenCalledTimes(1)
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('Tanda CD: casilla destildada -- manda reiniciarClave false y la confirmación dice "su misma clave de siempre"', async () => {
+    const cuentasVivas = mockearBase({ cuentas: { 44537978: 'u-flor' } })
+    mockearCambioOk(cuentasVivas, { ok: true, dniNuevo: '44537979', claveReiniciada: false })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const onSaved = vi.fn()
+    const onClose = vi.fn()
+    render(<NuevoSocioModal socio={{ ...socioBase, dni: '44537978' }} onClose={onClose} onSaved={onSaved} esperaCuenta={ESPERA_CORTA} />)
+    fireEvent.change(screen.getByLabelText('DNI'), { target: { value: '44537979' } })
+    fireEvent.click(await screen.findByLabelText('Reiniciar la clave al DNI nuevo'))
+    expect(screen.getByLabelText('Reiniciar la clave al DNI nuevo').checked).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar' }))
+
+    expect(
+      await screen.findByText('✓ DNI cambiado. Avisale al socio: ahora entra con DNI 44537979 y su misma clave de siempre.'),
+    ).toBeTruthy()
+    expect(supabase.functions.invoke.mock.calls[0][1].body.reiniciarClave).toBe(false)
+    expect(onSaved).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Entendido' }))
+    expect(onSaved).toHaveBeenCalledWith()
+    expect(onClose).toHaveBeenCalled()
+  })
+
+  it('Tanda CD: la función dice que el DNI ya tiene cuenta -- mensaje en rojo tal cual, no guarda nada', async () => {
+    mockearBase({ cuentas: { 44537978: 'u-flor' } })
+    supabase.functions.invoke.mockResolvedValue({
+      data: null,
+      error: {
+        name: 'FunctionsHttpError',
+        context: { status: 409, json: async () => ({ ok: false, error: DNI_OCUPADO, motivo: 'dni_en_otra_ficha', estado: 'sin_cambios' }) },
+      },
+    })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const onSaved = vi.fn()
+    render(<NuevoSocioModal socio={{ ...socioBase, dni: '44537978' }} onClose={vi.fn()} onSaved={onSaved} esperaCuenta={ESPERA_CORTA} />)
+    fireEvent.change(screen.getByLabelText('DNI'), { target: { value: '30111222' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar' }))
+
+    expect(await screen.findByText(DNI_OCUPADO)).toBeTruthy()
+    expect(cambiosEnviados).toBeNull()
+    expect(supabase.rpc).not.toHaveBeenCalled()
+    expect(onSaved).not.toHaveBeenCalled()
+  })
+
+  it('Tanda CD: casilla tildada pero no se pudo reiniciar la clave -- confirmación de "su misma clave" + el aviso adentro del modal', async () => {
+    const aviso = 'El DNI se cambió, pero no se pudo reiniciar la clave: va a entrar con el DNI nuevo y su clave de siempre.'
+    const cuentasVivas = mockearBase({ cuentas: { 44537978: 'u-flor' } })
+    mockearCambioOk(cuentasVivas, { ok: true, dniNuevo: '44537979', claveReiniciada: false, aviso })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const onSaved = vi.fn()
+    const onClose = vi.fn()
+    render(<NuevoSocioModal socio={{ ...socioBase, dni: '44537978' }} onClose={onClose} onSaved={onSaved} esperaCuenta={ESPERA_CORTA} />)
+    fireEvent.change(screen.getByLabelText('DNI'), { target: { value: '44537979' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar' }))
+
+    expect(
+      await screen.findByText('✓ DNI cambiado. Avisale al socio: ahora entra con DNI 44537979 y su misma clave de siempre.'),
+    ).toBeTruthy()
+    expect(screen.getByRole('alert').textContent).toBe(aviso)
+    expect(window.alert).not.toHaveBeenCalled()
+    expect(onSaved).not.toHaveBeenCalled()
+    expect(onClose).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Entendido' }))
+    expect(onSaved).toHaveBeenCalledWith()
+    expect(onClose).toHaveBeenCalled()
+  })
+
+  it('Tanda CD: si no se puede saber si tiene cuenta, no cambia ni guarda nada', async () => {
+    mockearBase({ errorBusqueda: { message: 'Failed to fetch' } })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const onSaved = vi.fn()
+    render(<NuevoSocioModal socio={{ ...socioBase, dni: '44537978' }} onClose={vi.fn()} onSaved={onSaved} esperaCuenta={ESPERA_CORTA} />)
+    fireEvent.change(screen.getByLabelText('DNI'), { target: { value: '44537979' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar' }))
+
+    expect(await screen.findByText(/No se pudo verificar si el socio tiene cuenta en la app/)).toBeTruthy()
+    expect(supabase.functions.invoke).not.toHaveBeenCalled()
+    expect(cambiosEnviados).toBeNull()
+    expect(onSaved).not.toHaveBeenCalled()
+  })
+
+  it('Tanda CD: con una disciplina destildada, la saca con el id de la cuenta de siempre (después del cambio el DNI viejo ya no tiene cuenta)', async () => {
+    const cuentasVivas = mockearBase({ cuentas: { 44537978: 'u-flor' } })
+    mockearCambioOk(cuentasVivas)
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const onSaved = vi.fn()
+    render(
+      <NuevoSocioModal
+        socio={{
+          ...socioBase,
+          dni: '44537978',
+          creditosPwaPorDisciplina: [{ disciplineId: 'd-crossfit', disciplineName: 'CrossFit', remainingCredits: 5 }],
+        }}
+        disciplinasActivas={[{ id: 'd-crossfit', name: 'CrossFit', kind: 'credits' }]}
+        onClose={vi.fn()}
+        onSaved={onSaved}
+        esperaCuenta={ESPERA_CORTA}
+      />,
+    )
+    fireEvent.click(screen.getByRole('checkbox', { name: 'CrossFit' }))
+    fireEvent.change(screen.getByLabelText('DNI'), { target: { value: '44537979' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Guardar' }))
+
+    await screen.findByRole('button', { name: 'Entendido' })
+    expect(supabase.rpc).toHaveBeenCalledWith('admin_quitar_disciplina_socio', { p_user_id: 'u-flor', p_discipline_id: 'd-crossfit' })
+    const ordenInvoke = supabase.functions.invoke.mock.invocationCallOrder[0]
+    const ordenQuitar = supabase.rpc.mock.invocationCallOrder[
+      supabase.rpc.mock.calls.findIndex(([nombre]) => nombre === 'admin_quitar_disciplina_socio')
+    ]
+    expect(ordenInvoke).toBeLessThan(ordenQuitar)
   })
 
   it('DNI-C: si la base rechaza el cambio (la consulta previa no vio la cuenta), muestra el mensaje de la base tal cual', async () => {
