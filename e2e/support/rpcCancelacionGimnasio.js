@@ -177,6 +177,9 @@ export function mockCancelacionGimnasio(tables, { ahora = () => new Date() } = {
 
   return {
     llamadas,
+    // Lo reusa la simulación de admin_guardar_disciplina (Tanda ES-0): sacar un
+    // horario cancela sus reservas por el mismo camino (_cancelar_reserva_por_gimnasio).
+    cancelarReserva,
     admin_quitar_de_clase: conError((request) => {
       const body = request.postDataJSON()
       llamadas.push({ fn: 'admin_quitar_de_clase', body })

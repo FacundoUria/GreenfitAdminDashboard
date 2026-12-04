@@ -14,6 +14,15 @@ export const DIAS_SEMANA_COMPLETA = [
   { numero: 0, corta: 'D', nombre: 'Domingo' },
 ]
 
+// Tanda ES-0: un horario que Seba saca NO se borra (perdería su historial de
+// reservas y asistencias). Queda en `classes` con days_of_week = '{}' -- como
+// la "Kick" -- y desde ahí deja de mostrarse en Disciplinas y Anunciar. Las
+// pantallas que arman la agenda por día (Clases, Home, la app) ya no lo ven
+// porque no se dicta ningún día.
+export function esHorarioSacado(clase) {
+  return (clase?.days_of_week ?? []).length === 0
+}
+
 const ORDEN_SEMANA = [1, 2, 3, 4, 5, 6, 0] // arranca en lunes
 const DIAS_LARGOS = { 0: 'Dom', 1: 'Lun', 2: 'Mar', 3: 'Mié', 4: 'Jue', 5: 'Vie', 6: 'Sáb' }
 

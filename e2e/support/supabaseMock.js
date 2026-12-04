@@ -5,6 +5,8 @@
 // silencio a producción -- mismo criterio de seguridad que "fail closed,
 // no fail open" (mismo patrón que greenfit-app/e2e/support/supabaseMock.ts,
 // dos repos separados sin paquete compartido entre sí).
+import { mockGuardarDisciplina } from './rpcGuardarDisciplina.js'
+
 export const SUPABASE_URL = 'https://e2e-mock.supabase.co'
 const SUPABASE_HOST = new URL(SUPABASE_URL).hostname
 
@@ -110,6 +112,9 @@ export async function mockSupabase(page, { user, tables = {}, rpc = {}, function
   // no hay ninguno (si no, todo spec que entra a Socios vería el cartel rojo de
   // "no se pudo calcular"); un spec que lo quiera probar pone su propia fixture.
   if (!('admin_socios_pendientes_de_cargar' in rpc)) rpc.admin_socios_pendientes_de_cargar = []
+  // Tanda ES-0 -- "Editar Disciplina" guarda todo con admin_guardar_disciplina:
+  // por defecto se simula sobre las mismas `tables` del spec.
+  if (!('admin_guardar_disciplina' in rpc)) rpc.admin_guardar_disciplina = mockGuardarDisciplina(tables).admin_guardar_disciplina
 
   await page.route(
     (url) => url.hostname === SUPABASE_HOST,

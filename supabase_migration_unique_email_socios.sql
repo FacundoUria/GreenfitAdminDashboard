@@ -1,3 +1,5 @@
+-- NO CORRER: contradice la regla de email opcional y repetible (Tanda ES)
+--
 -- Ejecutar en el SQL Editor de Supabase (Project > SQL Editor)
 --
 -- El script de importación (scripts/importar_socios.js) hace UPSERT por DNI

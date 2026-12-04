@@ -5,6 +5,7 @@ import { buscarSociosParaCheckin } from '../utils/fichaSocioPwa'
 import { formatFechaHora } from '../utils/fecha'
 import { ahoraEnArgentina } from '../utils/ahoraArgentina'
 import { esUnaSolaVezPasada, fechaUnicaCorta } from '../utils/claseUnaSolaVez'
+import { esHorarioSacado } from '../utils/horarios'
 
 const AUDIENCIAS = [
   { value: 'all', label: 'Todos los socios' },
@@ -41,12 +42,13 @@ function Anunciar() {
   useEffect(() => {
     supabase
       .from('classes')
-      .select('id, title, start_time, fecha_unica')
+      .select('id, title, start_time, fecha_unica, days_of_week')
       .order('start_time', { ascending: true })
-      // Una clase de una sola vez que ya pasó no tiene a quién avisarle nada.
+      // Una clase de una sola vez que ya pasó no tiene a quién avisarle nada,
+      // y un horario sacado (sin días, Tanda ES-0) tampoco: ya no se dicta.
       .then(({ data }) => {
         const hoy = ahoraEnArgentina().fecha
-        setClases((data ?? []).filter((c) => !esUnaSolaVezPasada(c.fecha_unica, hoy)))
+        setClases((data ?? []).filter((c) => !esUnaSolaVezPasada(c.fecha_unica, hoy) && !esHorarioSacado(c)))
       })
   }, [])
 

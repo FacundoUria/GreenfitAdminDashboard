@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { CalendarOff, CheckCircle2, Clock, Loader2, Pencil, Plus, Power, Tags, Trash2 } from 'lucide-react'
 import { supabase } from '../lib/supabaseClient'
 import DisciplinaModal from '../components/DisciplinaModal'
-import { agruparClasesPorBloqueHorario, formatearFranjaHoraria } from '../utils/horarios'
+import { agruparClasesPorBloqueHorario, esHorarioSacado, formatearFranjaHoraria } from '../utils/horarios'
 
 function Toast({ message }) {
   return (
@@ -64,7 +64,9 @@ function Disciplinas() {
       return
     }
     const porDisciplina = new Map()
-    for (const clase of clases ?? []) {
+    // Un horario sacado (sin días) no es parte del horario de la disciplina:
+    // sin este filtro aparecería como una línea suelta "19:00 a 20:00 hs".
+    for (const clase of (clases ?? []).filter((c) => !esHorarioSacado(c))) {
       const lista = porDisciplina.get(clase.discipline_id) ?? []
       lista.push(clase)
       porDisciplina.set(clase.discipline_id, lista)

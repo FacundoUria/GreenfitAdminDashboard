@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { formatearRangoDias, agruparClasesPorBloqueHorario, formatearFranjaHoraria } from '../../utils/horarios'
+import { formatearRangoDias, agruparClasesPorBloqueHorario, formatearFranjaHoraria, esHorarioSacado } from '../../utils/horarios'
 
 describe('formatearRangoDias', () => {
   it('colapsa 3+ días consecutivos en un rango', () => {
@@ -52,5 +52,18 @@ describe('formatearFranjaHoraria', () => {
   it('sin hora de fin, muestra solo la hora de inicio', () => {
     const bloque = { start: '09:00:00', end: null, dias: new Set([1]) }
     expect(formatearFranjaHoraria(bloque)).toBe('Lun — 09:00 hs')
+  })
+})
+
+// Tanda ES-0: un horario sacado queda en `classes` sin días (su historial sigue).
+describe('esHorarioSacado', () => {
+  it('sin días -> sacado', () => {
+    expect(esHorarioSacado({ days_of_week: [] })).toBe(true)
+    expect(esHorarioSacado({ days_of_week: null })).toBe(true)
+  })
+
+  it('con al menos un día -> sigue vigente (también una de una sola vez)', () => {
+    expect(esHorarioSacado({ days_of_week: [2, 4] })).toBe(false)
+    expect(esHorarioSacado({ days_of_week: [3], fecha_unica: '2026-12-09' })).toBe(false)
   })
 })
