@@ -1018,6 +1018,13 @@ function Socios() {
           }
           onCreditosActualizados={refrescarCreditosPwa}
           onAvisoSinCuenta={setAvisoCuenta}
+          // Tanda PSC (parte 4) -- su fila de "Pagos sin cargar en la app"
+          // (null: no figura; undefined: la lista está cargando o dio error).
+          pendienteDeCargar={
+            socioEnEdicion && !pendientes.cargando && !pendientes.error
+              ? (pendientes.lista.find((p) => String(p.socioId) === String(socioEnEdicion.id)) ?? null)
+              : undefined
+          }
         />
       )}
 

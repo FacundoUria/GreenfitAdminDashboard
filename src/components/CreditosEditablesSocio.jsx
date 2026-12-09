@@ -16,6 +16,17 @@ import {
   agregarAparatosSocio,
   editarFechaVencimientoSocio,
 } from '../utils/creditosPwa'
+import { creditosSinConfirmar } from '../utils/creditosSinConfirmar'
+
+// Tanda PSC (D1) -- Enter en un campo de Créditos hace la acción de SU fila
+// («Agregar», su «Guardar» o «Guardar fecha»), nunca el «Guardar» grande del
+// modal: este componente vive adentro del <form> de Editar Socio y, sin el
+// preventDefault, Enter mandaba ese form (y la fila se perdía).
+const alPresionarEnter = (accion) => (event) => {
+  if (event.key !== 'Enter') return
+  event.preventDefault()
+  accion()
+}
 
 // CAMBIO 5 (re-agregar Aparatos) -- mismo criterio PLAN-INDEPENDIENTE que ya
 // usan aparatosActivoReal() en SociosTabla.jsx y NuevoSocioModal.jsx
@@ -122,15 +133,23 @@ function CreditosEditablesSocio({
   onCreditosActualizados,
   // Cuánto seguir buscando una cuenta que se está creando. Solo los tests lo achican.
   esperaCuenta = ESPERA_CUENTA_CREDITOS,
+  // Tanda PSC (parte 1) -- avisa al modal la lista de lo que quedó sin
+  // confirmar (creditosSinConfirmar) cada vez que cambia; `marcarPendientes`
+  // (el modal ya frenó un cierre) pone en rojo esas filas.
+  onPendientesChange,
+  marcarPendientes = false,
 }) {
   const [userId, setUserId] = useState(null)
   const [filas, setFilas] = useState([])
   const [cargando, setCargando] = useState(true)
   const [error, setError] = useState(null)
-  // Texto que el admin está escribiendo en el input, por disciplineId --
-  // separado del valor real (`fila.remainingCredits`) para no pisar lo que
-  // está tipeando mientras cargar() todavía no confirmó el guardado.
-  const [valores, setValores] = useState({})
+  // Texto que el admin escribió en el input, SOLO de las filas que tocó, por
+  // disciplineId; el resto muestra el saldo real (`fila.remainingCredits`).
+  // Tanda PSC: antes era una copia de TODAS las filas que cargar() pisaba
+  // después de cada guardado -- un número tipeado en otra fila sin su
+  // «Guardar» se borraba sin aviso. Ahora sobrevive a la recarga y se limpia
+  // solo al guardar (o ajustar) esa misma fila.
+  const [editados, setEditados] = useState({})
   // Disciplina en vuelo -- deshabilita SOLO esa fila, no el resto. Clave
   // por `fila.disciplina` (nombre, siempre truthy) y NO por
   // `fila.disciplineId`: aunque hoy todo `disciplineId` viene resuelto
@@ -227,7 +246,6 @@ function CreditosEditablesSocio({
           proximoVencimiento: entrada.lotes?.[0]?.expiresAt ?? null,
         }))
         setFilas(nuevasFilas)
-        setValores(Object.fromEntries(nuevasFilas.map((f) => [f.disciplineId, String(f.remainingCredits)])))
       } catch (err) {
         if (cancelado) return
         setError(err instanceof Error ? err.message : 'No se pudieron cargar los créditos.')
@@ -271,7 +289,19 @@ function CreditosEditablesSocio({
   }, [buscandoCuenta, agotadoEn, claveBusqueda, socio.dni, intentosCuenta, esperaMsCuenta])
 
   const handleChangeValor = (disciplineId) => (event) => {
-    setValores((prev) => ({ ...prev, [disciplineId]: event.target.value }))
+    setEditados((prev) => ({ ...prev, [disciplineId]: event.target.value }))
+  }
+
+  // Lo que se ve en el input de una fila: lo tipeado, o el saldo real.
+  const valorDe = (fila) => editados[fila.disciplineId] ?? String(fila.remainingCredits)
+
+  const olvidarEditado = (disciplineId) => {
+    setEditados((prev) => {
+      if (!(disciplineId in prev)) return prev
+      const siguiente = { ...prev }
+      delete siguiente[disciplineId]
+      return siguiente
+    })
   }
 
   const handleGuardar = async (fila) => {
@@ -284,7 +314,7 @@ function CreditosEditablesSocio({
       return
     }
 
-    const texto = (valores[fila.disciplineId] ?? '').trim()
+    const texto = valorDe(fila).trim()
     const nuevoValor = Number(texto)
     if (texto === '' || !Number.isInteger(nuevoValor) || nuevoValor < 0) {
       window.alert('Ingresá un número entero mayor o igual a 0.')
@@ -298,6 +328,7 @@ function CreditosEditablesSocio({
     setProcesando(fila.disciplina)
     try {
       await fijarCreditosDisciplina(userId, fila.disciplineId, nuevoValor)
+      olvidarEditado(fila.disciplineId)
       setRefrescarTick((t) => t + 1)
       onCreditosActualizados?.()
     } catch (err) {
@@ -320,6 +351,8 @@ function CreditosEditablesSocio({
     setProcesando(fila.disciplina)
     try {
       await ajustarCreditoDisciplina(userId, fila.disciplineId, delta)
+      // El +1/-1 va sobre el saldo real: el input vuelve a mostrarlo (como antes).
+      olvidarEditado(fila.disciplineId)
       setRefrescarTick((t) => t + 1)
       onCreditosActualizados?.()
     } catch (err) {
@@ -386,6 +419,10 @@ function CreditosEditablesSocio({
       // componente tenga que calcular ni pasar ninguna fecha.
       await agregarAparatosSocio(userId)
       setAparatosAgregado(true)
+      // Tanda PSC -- se vuelve a leer, así aparece "Vencimiento del plan" con
+      // el lápiz en el mismo modal (antes había que cerrar y volver a abrir
+      // para llevar la fecha a la que pagó según la ficha).
+      setRefrescarTick((t) => t + 1)
       onCreditosActualizados?.()
     } catch (err) {
       window.alert(err instanceof Error ? err.message : 'No se pudo agregar Aparatos.')
@@ -453,6 +490,34 @@ function CreditosEditablesSocio({
   const hoyArgentina = ahoraEnArgentina().fecha
   const topeFechaPlan = fechaMasUnAnio(hoyArgentina)
 
+  // Tanda PSC (parte 1) -- lo que quedó sin confirmar. Lo que se está
+  // guardando en este momento no cuenta como "sin confirmar" (va aparte, como
+  // "se está guardando"). Con la sección en error no se ve ninguna fila para
+  // corregir: no se frena nada (si no, el modal quedaría sin poder cerrarse).
+  const nombreDisciplinaNueva = disciplinasActivas.find((d) => d.id === disciplinaNuevaId)?.name ?? ''
+  const guardandoAhora =
+    procesando ??
+    (guardandoNueva ? nombreDisciplinaNueva || 'la disciplina nueva' : null) ??
+    (guardandoFecha ? 'el vencimiento del plan' : null) ??
+    (guardandoAparatos ? 'Aparatos' : null)
+  const pendientes = error
+    ? []
+    : creditosSinConfirmar({
+        filas: filas.filter((fila) => fila.disciplina !== procesando),
+        editados,
+        agregar: agregando && !guardandoNueva ? { disciplina: nombreDisciplinaNueva, cantidad: cantidadNueva } : null,
+        fecha: tienePlanActivo && editandoFecha && !guardandoFecha ? { nueva: nuevaFechaPlan, actual: aFechaInput(fechaPlan) } : null,
+        guardando: guardandoAhora,
+      })
+  // Se avisa por texto (no por el array, que es nuevo en cada render) para no
+  // avisar de más.
+  const firmaPendientes = JSON.stringify(pendientes)
+  useEffect(() => {
+    onPendientesChange?.(JSON.parse(firmaPendientes))
+  }, [firmaPendientes, onPendientesChange])
+  const claveMarcada = new Set(marcarPendientes ? pendientes.map((p) => p.clave) : [])
+  const bordeFila = (clave, normal) => (claveMarcada.has(clave) ? 'border-red-500/70 ring-1 ring-red-500/40' : normal)
+
   // Antes esto era un chequeo síncrono sobre socios.plan (se sabía sin
   // esperar ninguna respuesta de red) -- ahora "¿hay algo que mostrar?"
   // depende de la carga real, así que solo se puede decidir DESPUÉS de
@@ -516,7 +581,10 @@ function CreditosEditablesSocio({
               reemplaza a "Cobrar" (que además ajusta cantidades). */}
           {tienePlanActivo &&
             (editandoFecha ? (
-              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-dashed border-white/15 bg-greenfit-card px-3 py-2.5">
+              <div
+                data-testid="editor-fecha-plan"
+                className={`flex flex-wrap items-center gap-2 rounded-lg border border-dashed bg-greenfit-card px-3 py-2.5 ${bordeFila('fecha', 'border-white/15')}`}
+              >
                 <span className="text-sm text-gray-300">Nuevo vencimiento:</span>
                 <input
                   type="date"
@@ -524,6 +592,7 @@ function CreditosEditablesSocio({
                   min={hoyArgentina}
                   max={topeFechaPlan}
                   onChange={(e) => setNuevaFechaPlan(e.target.value)}
+                  onKeyDown={alPresionarEnter(handleGuardarFecha)}
                   disabled={guardandoFecha}
                   aria-label="Nueva fecha de vencimiento del plan"
                   className="rounded-md border border-white/10 bg-greenfit-dark px-2 py-1.5 text-sm text-white outline-none focus:border-greenfit-primary disabled:opacity-50"
@@ -576,7 +645,7 @@ function CreditosEditablesSocio({
             return (
               <div
                 key={fila.disciplina}
-                className="flex flex-wrap items-center gap-3 rounded-lg border border-white/5 bg-greenfit-card px-3 py-2.5"
+                className={`flex flex-wrap items-center gap-3 rounded-lg border bg-greenfit-card px-3 py-2.5 ${bordeFila(`fila:${fila.disciplineId}`, 'border-white/5')}`}
               >
                 <div className="min-w-[110px] flex-1">
                   <p className="text-sm font-medium text-white">{fila.disciplina}</p>
@@ -599,8 +668,9 @@ function CreditosEditablesSocio({
                   type="number"
                   min="0"
                   step="1"
-                  value={valores[fila.disciplineId] ?? ''}
+                  value={valorDe(fila)}
                   onChange={handleChangeValor(fila.disciplineId)}
+                  onKeyDown={alPresionarEnter(() => handleGuardar(fila))}
                   disabled={enVuelo}
                   aria-label={`Créditos de ${fila.disciplina}`}
                   className="w-16 rounded-md border border-white/10 bg-greenfit-dark px-2 py-1.5 text-center text-sm text-white outline-none focus:border-greenfit-primary disabled:opacity-50"
@@ -619,7 +689,7 @@ function CreditosEditablesSocio({
                 <button
                   type="button"
                   onClick={() => handleGuardar(fila)}
-                  disabled={enVuelo || Number(valores[fila.disciplineId]) === fila.remainingCredits}
+                  disabled={enVuelo || Number(valorDe(fila)) === fila.remainingCredits}
                   className="flex h-9 shrink-0 items-center justify-center rounded-md bg-greenfit-primary/15 px-3 text-xs font-semibold text-greenfit-primary transition-colors hover:bg-greenfit-primary/25 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   {enVuelo ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Guardar'}
@@ -636,7 +706,10 @@ function CreditosEditablesSocio({
               // del botón termina sin comportamiento predecible). El botón
               // de abajo llama a handleAgregarDisciplina() directo por
               // onClick, no por onSubmit.
-              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-dashed border-white/15 bg-greenfit-card px-3 py-2.5">
+              <div
+                data-testid="fila-agregar-disciplina"
+                className={`flex flex-wrap items-center gap-3 rounded-lg border border-dashed bg-greenfit-card px-3 py-2.5 ${bordeFila('agregar', 'border-white/15')}`}
+              >
                 <select
                   value={disciplinaNuevaId}
                   onChange={(e) => setDisciplinaNuevaId(e.target.value)}
@@ -659,6 +732,7 @@ function CreditosEditablesSocio({
                   placeholder="Créditos"
                   value={cantidadNueva}
                   onChange={(e) => setCantidadNueva(e.target.value)}
+                  onKeyDown={alPresionarEnter(handleAgregarDisciplina)}
                   disabled={guardandoNueva}
                   aria-label="Créditos a agregar"
                   className="w-20 rounded-md border border-white/10 bg-greenfit-dark px-2 py-1.5 text-center text-sm text-white outline-none focus:border-greenfit-primary disabled:opacity-50"

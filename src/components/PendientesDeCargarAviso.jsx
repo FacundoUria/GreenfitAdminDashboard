@@ -5,9 +5,11 @@ import { formatearPlanes } from '../utils/planes'
 // T5 -- cartel "Pendientes de cargar" arriba de la tabla de Socios.
 // Socios que pagaron sin cuenta en la app, ya tienen cuenta y desde su último
 // pago no se les creó ningún lote en la app, ni siquiera uno que ya venció
-// (admin_socios_pendientes_de_cargar, Pendientes-UP). Desde T5 nadie les
-// copia la ficha solo: Seba les carga los créditos desde Editar Socio →
-// Créditos.
+// (admin_socios_pendientes_de_cargar, Pendientes-UP). Tanda PSC: tampoco
+// figura quien ya tiene en la app lotes vigentes que cubren lo que dice la
+// ficha (cada disciplina del plan, hasta la fecha pagada o después). Desde T5
+// nadie les copia la ficha solo: Seba les carga los créditos desde Editar
+// Socio → Créditos, donde ve "Lo que pagó según la ficha".
 //
 // `estado`: { cargando, error, lista }. R5: si la consulta falla se muestra
 // en rojo con el motivo y "Reintentar" -- nunca una lista vacía en silencio.

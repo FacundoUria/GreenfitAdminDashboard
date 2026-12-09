@@ -421,6 +421,68 @@ export function mockAdminAgregarAparatosSocio(tables) {
   }
 }
 
+// admin_socios_pendientes_de_cargar() -- "Pagos sin cargar en la app",
+// calculada en cada llamada desde las MISMAS `tables` del spec (así, cargar
+// algo desde Editar Socio saca al socio de verdad). Mismo criterio que el SQL
+// (supabase_migration_tanda_psc_pendientes_cubiertos.sql):
+// - ficha activa, fecha_vencimiento >= hoy, ultimo_pago >= hoy - 35 (días en
+//   Argentina), y una cuenta (profile) con su DNI;
+// - Pendientes-UP: ningún lote creado desde las 00:00 AR del día del pago;
+// - Tanda PSC: tampoco figura si cada entrada no vacía del plan de la ficha
+//   tiene un lote vigente de esa disciplina (sin distinguir mayúsculas ni
+//   espacios; "Pase Libre" = la de membresía) que vence (día AR) el día de la
+//   ficha o después. Plan vacío: sigue figurando.
+export function mockPendientesDeCargar(tables) {
+  const normalizar = (texto) => String(texto ?? '').trim().toLowerCase()
+
+  return () => {
+    const ahoraISO = new Date().toISOString()
+    const hoy = diaArgentinaISO(ahoraISO)
+    const disciplinaPorId = new Map((tables.disciplines ?? []).map((d) => [d.id, d]))
+
+    const lotesDe = (dni) => {
+      const ids = new Set((tables.profiles ?? []).filter((p) => p.dni === dni).map((p) => p.id))
+      return (tables.user_credits ?? []).filter((uc) => ids.has(uc.user_id))
+    }
+
+    const cubierta = (socio, entrada) =>
+      lotesDe(socio.dni).some((uc) => {
+        const disciplina = disciplinaPorId.get(uc.discipline_id) ?? uc.discipline
+        if (!disciplina || !uc.expires_at || uc.expires_at <= ahoraISO) return false
+        if (diaArgentinaISO(uc.expires_at) < socio.fecha_vencimiento) return false
+        return (
+          normalizar(disciplina.name) === normalizar(entrada) ||
+          (normalizar(entrada) === 'pase libre' && disciplina.kind === 'membership')
+        )
+      })
+
+    return (tables.socios ?? [])
+      .filter((s) => s.activo !== false)
+      .filter((s) => s.fecha_vencimiento && s.fecha_vencimiento >= hoy)
+      .filter((s) => s.ultimo_pago && s.ultimo_pago >= sumarDiasUTC(hoy, -35))
+      .filter((s) => (tables.profiles ?? []).some((p) => p.dni === s.dni))
+      .filter((s) => {
+        const desde = new Date(`${s.ultimo_pago}T00:00:00-03:00`).getTime()
+        return !lotesDe(s.dni).some((uc) => new Date(uc.created_at).getTime() >= desde)
+      })
+      .filter((s) => {
+        const entradas = (s.plan ?? []).filter((entrada) => normalizar(entrada) !== '')
+        return entradas.length === 0 || !entradas.every((entrada) => cubierta(s, entrada))
+      })
+      .sort((a, b) => b.ultimo_pago.localeCompare(a.ultimo_pago) || String(a.id).localeCompare(String(b.id)))
+      .map((s) => ({
+        socio_id: s.id,
+        nombre: s.nombre,
+        apellido: s.apellido,
+        dni: s.dni,
+        plan: s.plan,
+        creditos_ficha: s.creditos,
+        fecha_vencimiento_ficha: s.fecha_vencimiento,
+        ultimo_pago: s.ultimo_pago,
+      }))
+  }
+}
+
 // admin_editar_fecha_vencimiento_socio() (CAMBIO 3 "editar la fecha del
 // plan", supabase_migration_admin_editar_fecha_vencimiento_socio.sql) --
 // ADITIVO, no reemplaza a admin_acreditar_creditos_manual/

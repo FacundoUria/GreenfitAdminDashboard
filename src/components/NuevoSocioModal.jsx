@@ -1,9 +1,15 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { X } from 'lucide-react'
 import { supabase } from '../lib/supabaseClient'
-import { diferenciaEnDias, proximoVencimiento, toISODate } from '../utils/fecha'
+import { diferenciaEnDias, formatFecha, proximoVencimiento, toISODate } from '../utils/fecha'
 import { ahoraEnArgentina } from '../utils/ahoraArgentina'
-import { PLANES_DISPONIBLES, normalizarPlanes, planesDeCreditos, tienePlanDeVencimiento } from '../utils/planes'
+import {
+  PLANES_DISPONIBLES,
+  formatearPlanes,
+  normalizarPlanes,
+  planesDeCreditos,
+  tienePlanDeVencimiento,
+} from '../utils/planes'
 import { resolverDisciplinaId } from '../utils/creditosPwa'
 import { resolverUserIdPorDni, buscarCuentaPwaPorDni, esperarCuentaPwa } from '../utils/fichaSocioPwa'
 import { cambiarDniConCuenta, textoConfirmarCambioDni, textoDniCambiado } from '../utils/cambioDni'
@@ -102,6 +108,47 @@ function aparatosActivoReal(socio) {
   return new Date(`${socio.fechaVencimiento}T00:00:00`).getTime() > Date.now()
 }
 
+// Tanda PSC (parte 4) -- "Lo que pagó según la ficha", arriba de Créditos,
+// cuando el socio está en "Pagos sin cargar en la app". Sale de la misma fila
+// del aviso (admin_socios_pendientes_de_cargar), sin consultas nuevas: así
+// Seba carga lo que pagó (caso Leo: cargó CrossFit en vez de Aparatos) y con
+// la fecha que pagó. `yaNoFigura` (D5): era pendiente al abrir y ya no lo es.
+function PagoSegunFicha({ pago, yaNoFigura }) {
+  const sinPlan = normalizarPlanes(pago.plan).length === 0
+  const creditos = pago.creditosFicha > 0 ? ` · ${pago.creditosFicha} crédito${pago.creditosFicha === 1 ? '' : 's'}` : ''
+  const hasta = formatFecha(pago.fechaVencimientoFicha)
+  return (
+    <div
+      data-testid="pago-segun-ficha"
+      className="flex flex-col gap-1 rounded-lg border border-amber-400/30 bg-amber-400/5 p-3 text-sm sm:col-span-2"
+    >
+      {sinPlan ? (
+        <>
+          <p className="font-semibold text-amber-200">
+            La ficha no dice qué pagó (sin plan){creditos} · hasta el {hasta}.
+          </p>
+          <p className="text-xs text-amber-300">Preguntale al socio qué pagó antes de cargar.</p>
+        </>
+      ) : (
+        <>
+          <p className="font-semibold text-amber-200">
+            Lo que pagó según la ficha: {formatearPlanes(pago.plan)}
+            {creditos} · hasta el {hasta}
+          </p>
+          <p className="text-xs text-amber-300">
+            Cargá eso abajo, en Créditos. Si queda con otra fecha, cambiala a {hasta} con el lápiz de «Vencimiento del plan».
+          </p>
+        </>
+      )}
+      {yaNoFigura && (
+        <p role="status" className="text-xs font-semibold text-greenfit-primary">
+          Listo: ya no figura en «Pagos sin cargar en la app».
+        </p>
+      )}
+    </div>
+  )
+}
+
 function NuevoSocioModal({
   socio,
   disciplinasActivas = [],
@@ -118,9 +165,43 @@ function NuevoSocioModal({
   // Cuánto esperar a que aparezca la cuenta de la app recién pedida. Solo los
   // tests lo achican.
   esperaCuenta = ESPERA_CUENTA_MODAL,
+  // Tanda PSC (parte 4) -- la fila de "Pagos sin cargar en la app" de este
+  // socio (Socios.jsx): objeto = figura; null = no figura; undefined = no se
+  // sabe (la lista está cargando o dio error).
+  pendienteDeCargar,
 }) {
   const esEdicion = Boolean(socio)
   const [form, setForm] = useState(() => formInicial(socio))
+
+  // Tanda PSC (parte 1) -- lo que quedó sin confirmar en Créditos (lo avisa
+  // CreditosEditablesSocio). Con algo ahí, Guardar, Cancelar, la X y "Editar
+  // este socio" no hacen nada y se muestra en rojo qué falta. `frenado`:
+  // null, 'guardar' o 'cerrar' (qué se intentó); se apaga solo cuando ya no
+  // queda nada pendiente.
+  const [creditosPendientes, setCreditosPendientes] = useState([])
+  const [frenado, setFrenado] = useState(null)
+  const handlePendientesChange = useCallback((lista) => {
+    setCreditosPendientes(lista)
+    if (lista.length === 0) setFrenado(null)
+  }, [])
+  // true = se frenó.
+  const frenarSiHayPendientes = (motivo) => {
+    if (creditosPendientes.length === 0) return false
+    setFrenado(motivo)
+    return true
+  }
+  const handleCerrar = () => {
+    if (frenarSiHayPendientes('cerrar')) return
+    onClose()
+  }
+
+  // Tanda PSC (parte 4) -- la fila del aviso al abrir (o apenas llega, si la
+  // lista todavía estaba cargando), para seguir mostrando lo que pagó después
+  // de que el socio sale del aviso.
+  const [pagoAlAbrir, setPagoAlAbrir] = useState(pendienteDeCargar ?? null)
+  if (esEdicion && pendienteDeCargar && !pagoAlAbrir) setPagoAlAbrir(pendienteDeCargar)
+  const pagoSegunFicha = esEdicion ? (pendienteDeCargar ?? pagoAlAbrir) : null
+  const yaNoFigura = Boolean(pagoAlAbrir) && pendienteDeCargar === null
   const [guardando, setGuardando] = useState(false)
   // Mientras se espera a que on_socio_dni_upsert cree la cuenta de la app
   // (asíncrono, unos segundos): cartel "Creando la cuenta en la app…".
@@ -294,6 +375,11 @@ function NuevoSocioModal({
   const handleSubmit = async (event) => {
     event.preventDefault()
 
+    // Tanda PSC (parte 1) -- antes de cualquier validación o escritura: con
+    // algo sin confirmar en Créditos no se guarda nada (antes la fila de
+    // «Agregar» a medias se perdía sin aviso).
+    if (frenarSiHayPendientes('guardar')) return
+
     // Caso Florencia Carrascosa (socio 473): en EDICIÓN el DNI se exigía
     // siempre, así que a ninguno de los ~670 socios históricos sin DNI válido
     // se le podía editar nada. Ahora se exige (y se manda) solo si cambió;
@@ -444,12 +530,13 @@ function NuevoSocioModal({
         ...(dniCambio && !cambioDniHecho ? { dni: dniNuevo } : {}),
         email: form.email,
         telefono: form.telefono,
-        // FIX (checkboxes "reflejan la realidad") -- ya no es form.planes
-        // (el estado libremente tildable de siempre) sino planesActuales:
-        // lo que está REALMENTE activo hoy, menos lo que se acaba de sacar
-        // arriba -- socios.plan queda reflejando la realidad post-cambios,
-        // no lo que Seba haya tildado a mano en algún momento anterior.
-        plan: planesActuales,
+        // Tanda PSC (parte 2) -- `plan` se escribe SOLO si Seba destildó algo:
+        // ahí es lo REALMENTE activo hoy menos lo que se acaba de sacar arriba
+        // (planesActuales, fix "checkboxes reflejan la realidad"). Antes se
+        // escribía siempre, y un «Guardar» cualquiera a un socio que pagó sin
+        // cuenta (nada activo en la app todavía) le borraba lo que pagó: caso
+        // Enrique Vazquez, plan [] y en el aviso "Sin plan".
+        ...(disciplinasARemover.length > 0 ? { plan: planesActuales } : {}),
       }
       resultado = await supabase.from('socios').update(cambios).eq('id', socio.id).select()
     } else {
@@ -739,7 +826,7 @@ function NuevoSocioModal({
           </h2>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCerrar}
             aria-label="Cerrar"
             className="flex h-10 w-10 items-center justify-center rounded-lg text-gray-400 transition-colors hover:bg-white/5 hover:text-white"
           >
@@ -957,7 +1044,10 @@ function NuevoSocioModal({
               </p>
               <button
                 type="button"
-                onClick={() => onEditarSocioExistente?.(socioDuplicado)}
+                onClick={() => {
+                  if (frenarSiHayPendientes('cerrar')) return
+                  onEditarSocioExistente?.(socioDuplicado)
+                }}
                 className="self-start rounded-lg border border-amber-400/40 px-3 py-1.5 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-500/15"
               >
                 Editar este socio
@@ -1012,11 +1102,15 @@ function NuevoSocioModal({
             </div>
           )}
 
+          {pagoSegunFicha && <PagoSegunFicha pago={pagoSegunFicha} yaNoFigura={yaNoFigura} />}
+
           {esEdicion && (
             <CreditosEditablesSocio
               socio={socio}
               disciplinasActivas={disciplinasActivas}
               onCreditosActualizados={onCreditosActualizados}
+              onPendientesChange={handlePendientesChange}
+              marcarPendientes={frenado !== null}
             />
           )}
 
@@ -1031,10 +1125,27 @@ function NuevoSocioModal({
             </p>
           )}
 
+          {frenado && creditosPendientes.length > 0 && (
+            <div
+              role="alert"
+              data-testid="creditos-sin-confirmar"
+              className="flex flex-col gap-1.5 rounded-lg border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-300 sm:col-span-2"
+            >
+              <p className="font-semibold">
+                {frenado === 'guardar' ? 'No se guardó nada.' : 'No se cerró.'} En Créditos quedó algo sin confirmar:
+              </p>
+              <ul className="flex list-disc flex-col gap-1 pl-5">
+                {creditosPendientes.map((pendiente) => (
+                  <li key={pendiente.clave}>{pendiente.texto}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           <div className="mt-2 flex flex-col-reverse gap-3 sm:col-span-2 sm:flex-row sm:justify-end">
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleCerrar}
               className="flex min-h-[44px] items-center justify-center rounded-lg border border-white/10 px-4 py-2 text-sm font-medium text-gray-300 transition-colors hover:bg-white/5 hover:text-white"
             >
               Cancelar
