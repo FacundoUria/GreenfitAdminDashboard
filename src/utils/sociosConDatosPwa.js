@@ -43,9 +43,10 @@ export function esSocioActivo(socioCombinado, fechaReferencia = new Date()) {
 }
 
 // Créditos + Aparatos (+ avatar/nivel si `conNiveles`) de esos DNIs, todo con
-// `lanzarSiFalla`: o llega todo, o se lanza.
-export async function cargarDatosPwaDeSocios(dnis, { conNiveles = false } = {}) {
-  const opciones = { lanzarSiFalla: true }
+// `lanzarSiFalla`: o llega todo, o se lanza. `signal` (opcional): abortarlo
+// cancela los pedidos en curso.
+export async function cargarDatosPwaDeSocios(dnis, { conNiveles = false, signal } = {}) {
+  const opciones = { lanzarSiFalla: true, signal }
   const [creditosPorDni, membresias, gamificacionPorDni] = await Promise.all([
     fetchCreditosPorDisciplina(dnis, opciones),
     fetchMembresiasVigentesPorDni(dnis, opciones),
@@ -58,14 +59,39 @@ export class ErrorCargaSocios extends Error {}
 
 // TODOS los socios (paginados, orden fijo por id) + sus datos de la app.
 // Lanza ErrorCargaSocios si falla la tabla `socios`, o el error de la parte
-// de la app que haya fallado.
-export async function cargarSociosConDatosPwa({ conNiveles = false } = {}) {
-  const { data, error } = await fetchTodosLosSocios()
+// de la app que haya fallado. `signal` (opcional): abortarlo cancela los
+// pedidos en curso.
+export async function cargarSociosConDatosPwa({ conNiveles = false, signal } = {}) {
+  const { data, error } = await fetchTodosLosSocios({ signal })
   if (error) throw new ErrorCargaSocios(`No se pudieron cargar los socios: ${error.message}`)
   const filas = data ?? []
   const datos = await cargarDatosPwaDeSocios(
     filas.map((s) => s.dni),
-    { conNiveles },
+    { conNiveles, signal },
   )
   return { filas, ...datos }
+}
+
+// Límite de tiempo de la carga completa de Socios. Ni el navegador ni
+// supabase-js le ponen un límite a un pedido: uno que nunca contesta
+// (conexión colgada) dejaba la pantalla en "Cargando socios…" para siempre,
+// sin botón para salir (caso real, video de Seba). Una carga normal tarda
+// unos pocos segundos; 25 s deja margen para una conexión lenta y para los
+// reintentos de supabase-js (hasta 7 s por pedido que falla).
+export const LIMITE_CARGA_SOCIOS_MS = 25_000
+
+export class ErrorTiempoAgotado extends Error {}
+
+// Espera `promesa` hasta `ms`. Si no terminó, rechaza con ErrorTiempoAgotado
+// y aborta `controlador`, así los pedidos que seguían colgados se cancelan.
+// Si la promesa original contesta después, su respuesta se descarta.
+export function conLimiteDeTiempo(promesa, ms, controlador) {
+  let temporizador
+  const limite = new Promise((_, rechazar) => {
+    temporizador = setTimeout(() => {
+      rechazar(new ErrorTiempoAgotado(`La carga tardó más de ${ms / 1000} s.`))
+      controlador?.abort()
+    }, ms)
+  })
+  return Promise.race([promesa, limite]).finally(() => clearTimeout(temporizador))
 }

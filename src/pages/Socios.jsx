@@ -21,7 +21,10 @@ import {
   cargarDatosPwaDeSocios,
   cargarSociosConDatosPwa,
   combinarSocioConPwa,
+  conLimiteDeTiempo,
   ErrorCargaSocios,
+  ErrorTiempoAgotado,
+  LIMITE_CARGA_SOCIOS_MS,
 } from '../utils/sociosConDatosPwa'
 import {
   buscarCuentaPwaPorDni,
@@ -137,6 +140,9 @@ function ordenarPorNombre(lista) {
 }
 
 function mensajeErrorCarga(err) {
+  if (err instanceof ErrorTiempoAgotado) {
+    return `La carga de los socios tardó más de ${LIMITE_CARGA_SOCIOS_MS / 1000} segundos y se cortó. Puede ser la conexión: tocá "Reintentar".`
+  }
   if (err instanceof ErrorCargaSocios) return 'No se pudieron cargar los socios. Verificá la conexión con Supabase.'
   return 'No se pudieron cargar los créditos, Aparatos o niveles de la app. No se muestran la tabla ni los números para no dar datos incompletos. Verificá la conexión con Supabase.'
 }
@@ -226,16 +232,28 @@ function Socios() {
   // falla: aviso en rojo con "Reintentar", nunca un número parcial (R5).
   // `cargaActual` descarta la respuesta de una carga vieja si se pidió otra
   // después (ej. guardar dos veces seguidas).
+  //
+  // Límite de tiempo: si la carga completa no terminó en
+  // LIMITE_CARGA_SOCIOS_MS, se corta con el mismo aviso en rojo y
+  // "Reintentar" (antes un pedido colgado dejaba "Cargando socios…" para
+  // siempre). `controladorCarga` cancela los pedidos de la carga anterior
+  // cuando se corta o cuando empieza otra (ej. "Reintentar").
   const cargaActual = useRef(0)
+  const controladorCarga = useRef(null)
   const fetchSocios = async () => {
     const estaCarga = ++cargaActual.current
+    controladorCarga.current?.abort()
+    const controlador = new AbortController()
+    controladorCarga.current = controlador
     setLoading(true)
     setError(null)
 
     try {
-      const { filas, creditosPorDni: creditos, membresias, gamificacionPorDni: gamificacion } = await cargarSociosConDatosPwa({
-        conNiveles: true,
-      })
+      const { filas, creditosPorDni: creditos, membresias, gamificacionPorDni: gamificacion } = await conLimiteDeTiempo(
+        cargarSociosConDatosPwa({ conNiveles: true, signal: controlador.signal }),
+        LIMITE_CARGA_SOCIOS_MS,
+        controlador,
+      )
       if (estaCarga !== cargaActual.current) return
       setSocios(ordenarPorNombre(filas.map(mapearSocio)))
       setCreditosPorDni(creditos)

@@ -48,11 +48,17 @@ function esErrorDeRelacionFaltante(error) {
 // `construirQuery` es una FUNCIÓN que arma una consulta nueva en cada
 // vuelta (mismo `.select()/.eq()/.in()` de siempre, sin `.range()` propio),
 // no un objeto de consulta ya armado.
-export async function fetchTodasLasFilas(construirQuery, tamanoLote = 1000) {
+//
+// `signal` (opcional, un AbortSignal): si se aborta, los pedidos en curso se
+// cancelan -- lo usa Socios para cortar una carga que se pasó del límite de
+// tiempo (ver conLimiteDeTiempo en sociosConDatosPwa.js).
+export async function fetchTodasLasFilas(construirQuery, { tamanoLote = 1000, signal } = {}) {
   const filas = []
   let desde = 0
   while (true) {
-    const { data, error } = await construirQuery().range(desde, desde + tamanoLote - 1)
+    let consulta = construirQuery()
+    if (signal) consulta = consulta.abortSignal(signal)
+    const { data, error } = await consulta.range(desde, desde + tamanoLote - 1)
     if (error) return { data: null, error }
     filas.push(...(data ?? []))
     if (!data || data.length < tamanoLote) break
@@ -75,11 +81,11 @@ export const TAMANO_LOTE_IDS = 100
 // `construirQuery(lote)` arma una consulta nueva para ese lote y TIENE que
 // incluir un `.order()` fijo (la paginación con .range() sin orden no es
 // determinística: una fila puede repetirse o saltearse entre páginas).
-export async function fetchPorLotesDeIds(ids, construirQuery, tamanoLote = TAMANO_LOTE_IDS) {
+export async function fetchPorLotesDeIds(ids, construirQuery, { tamanoLote = TAMANO_LOTE_IDS, signal } = {}) {
   const lotes = []
   for (let i = 0; i < ids.length; i += tamanoLote) lotes.push(ids.slice(i, i + tamanoLote))
 
-  const respuestas = await Promise.all(lotes.map((lote) => fetchTodasLasFilas(() => construirQuery(lote))))
+  const respuestas = await Promise.all(lotes.map((lote) => fetchTodasLasFilas(() => construirQuery(lote), { signal })))
   const conError = respuestas.find((r) => r.error)
   if (conError) return { data: null, error: conError.error }
   return { data: respuestas.flatMap((r) => r.data ?? []), error: null }
@@ -88,8 +94,8 @@ export async function fetchPorLotesDeIds(ids, construirQuery, tamanoLote = TAMAN
 // Todos los socios de la tabla `socios`, paginados (sin esto, con más de 1000
 // socios la respuesta se cortaba en silencio y todos los números de la
 // pantalla quedaban cortos) y con orden fijo por id.
-export async function fetchTodosLosSocios() {
-  return fetchTodasLasFilas(() => supabase.from('socios').select('*').order('id', { ascending: true }))
+export async function fetchTodosLosSocios({ signal } = {}) {
+  return fetchTodasLasFilas(() => supabase.from('socios').select('*').order('id', { ascending: true }), { signal })
 }
 
 // Qué hacer cuando una de las consultas de abajo falla: por defecto se
@@ -173,6 +179,7 @@ export async function fetchAvataresYNiveles(dnis, opciones) {
 
   const { data: perfiles, error: perfilesError } = await fetchPorLotesDeIds(dnisValidos, (lote) =>
     supabase.from('profiles').select('id, dni, avatar_url').in('dni', lote).order('id', { ascending: true }),
+    { signal: opciones?.signal },
   )
   if (perfilesError) {
     return fallar(opciones, 'No se pudieron traer los perfiles PWA para la tabla de socios:', perfilesError, new Map())
@@ -186,6 +193,7 @@ export async function fetchAvataresYNiveles(dnis, opciones) {
   if (userIds.length > 0) {
     const { data: eventos, error: xpError } = await fetchPorLotesDeIds(userIds, (lote) =>
       supabase.from('xp_events').select('id, user_id, xp_amount').in('user_id', lote).order('id', { ascending: true }),
+      { signal: opciones?.signal },
     )
     if (xpError && !esErrorDeRelacionFaltante(xpError)) {
       fallar(opciones, 'No se pudo traer XP para la tabla de socios:', xpError, null)
@@ -237,6 +245,7 @@ export async function fetchCreditosPorDisciplina(dnis, opciones) {
 
   const { data: perfiles, error: perfilesError } = await fetchPorLotesDeIds(dnisValidos, (lote) =>
     supabase.from('profiles').select('id, dni').in('dni', lote).order('id', { ascending: true }),
+    { signal: opciones?.signal },
   )
   if (perfilesError) {
     return fallar(opciones, 'No se pudieron resolver las cuentas PWA para los créditos por disciplina:', perfilesError, new Map())
@@ -251,6 +260,7 @@ export async function fetchCreditosPorDisciplina(dnis, opciones) {
       .select('id, user_id, remaining_credits, expires_at, discipline:disciplines(id, name, kind)')
       .in('user_id', lote)
       .order('id', { ascending: true }),
+    { signal: opciones?.signal },
   )
   if (creditosError) {
     if (esErrorDeRelacionFaltante(creditosError)) return new Map()
@@ -356,6 +366,7 @@ export async function fetchMembresiasVigentesPorDni(dnis, opciones) {
 
   const { data: perfiles, error: perfilesError } = await fetchPorLotesDeIds(dnisValidos, (lote) =>
     supabase.from('profiles').select('id, dni').in('dni', lote).order('id', { ascending: true }),
+    { signal: opciones?.signal },
   )
   if (perfilesError) {
     return fallar(opciones, 'No se pudieron resolver las cuentas PWA para confirmar Aparatos vigente:', perfilesError, vacio())
@@ -378,6 +389,7 @@ export async function fetchMembresiasVigentesPorDni(dnis, opciones) {
       .select('id, user_id, expires_at, discipline:disciplines(id, name, kind)')
       .in('user_id', lote)
       .order('id', { ascending: true }),
+    { signal: opciones?.signal },
   )
   if (aparatosError) {
     if (esErrorDeRelacionFaltante(aparatosError)) return { vigentePorDni: resultado, disciplinasPorDni }

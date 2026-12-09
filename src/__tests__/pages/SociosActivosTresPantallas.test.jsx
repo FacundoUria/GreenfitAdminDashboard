@@ -38,7 +38,7 @@ vi.mock('../../lib/supabaseClient', () => {
   const crearChain = (tabla) => {
     const q = { in: null }
     const chain = {}
-    for (const metodo of ['select', 'eq', 'order', 'contains', 'gte', 'lte', 'is', 'limit', 'ilike', 'or', 'neq']) {
+    for (const metodo of ['select', 'eq', 'order', 'contains', 'gte', 'lte', 'is', 'limit', 'ilike', 'or', 'neq', 'abortSignal']) {
       chain[metodo] = () => chain
     }
     chain.in = (columna, valores) => ((q.in = { columna, valores: new Set(valores) }), chain)
