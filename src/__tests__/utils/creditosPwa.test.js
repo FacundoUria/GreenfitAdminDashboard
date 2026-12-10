@@ -8,7 +8,6 @@ import { supabase } from '../../lib/supabaseClient'
 import * as creditosPwa from '../../utils/creditosPwa'
 import {
   resolverDisciplinaId,
-  sincronizarEstadoCuentaPwa,
   fijarCreditosDisciplina,
   ajustarCreditoDisciplina,
   editarFechaVencimientoSocio,
@@ -44,14 +43,12 @@ describe('T5 -- el Admin ya no escribe user_credits directo', () => {
     const tablas = []
     mockedFrom.mockImplementation((table) => {
       tablas.push(table)
-      if (table === 'profiles') return makeChain({ data: { id: 'user-1' }, error: null })
       if (table === 'disciplines') return makeChain({ data: [{ id: 'disc-1', name: 'CrossFit', created_at: '2025-01-01' }], error: null })
       throw new Error(`tabla inesperada: ${table}`)
     })
     mockedRpc.mockResolvedValue({ data: null, error: null })
 
     await resolverDisciplinaId('CrossFit')
-    await sincronizarEstadoCuentaPwa({ dni: '30111222', activo: true })
     await fijarCreditosDisciplina('user-1', 'disc-1', 3)
     await ajustarCreditoDisciplina('user-1', 'disc-1', 1)
 
@@ -59,72 +56,15 @@ describe('T5 -- el Admin ya no escribe user_credits directo', () => {
   })
 })
 
-// Bug real (TAREA 1): ~750 socios importados de Crossfy sin DNI cargado
-// nunca podían resolverse contra su cuenta de la PWA -- resolverUserId
-// dependía EXCLUSIVAMENTE del DNI. Ahora, sin DNI (o si el DNI no matchea),
-// cae a buscar por email. (Antes se probaba a través de sincronizarCreditosPwa,
-// borrada en T5; hoy la usa sincronizarEstadoCuentaPwa, la baja/reactivación.)
-describe('resolución de cuenta PWA con fallback a email (sin DNI cargado), vía sincronizarEstadoCuentaPwa', () => {
-  beforeEach(() => vi.clearAllMocks())
-
-  it('sin DNI, resuelve la cuenta PWA por email y actualiza el acceso igual', async () => {
-    const consultas = []
-    mockedFrom.mockImplementation((table) => {
-      const chain = makeChain({ data: { id: 'user-1' }, error: null })
-      chain.ilike = vi.fn((columna, valor) => {
-        consultas.push(`${columna}~${valor}`)
-        return chain
-      })
-      chain.eq = vi.fn((columna, valor) => {
-        consultas.push(`${columna}=${valor}`)
-        return chain
-      })
-      if (table !== 'profiles') throw new Error(`tabla inesperada: ${table}`)
-      return chain
-    })
-
-    const resultado = await sincronizarEstadoCuentaPwa({ dni: null, email: 'martina@example.com', activo: false })
-
-    expect(resultado).toEqual({ synced: true })
-    // No intenta resolver por dni (no vino): solo por email, y después el UPDATE por id.
-    expect(consultas).toEqual(['email~martina@example.com', 'id=user-1'])
-  })
-
-  it('con DNI que no matchea ninguna cuenta, cae al email como respaldo', async () => {
-    let lecturas = 0
-    mockedFrom.mockImplementation((table) => {
-      if (table !== 'profiles') throw new Error(`tabla inesperada: ${table}`)
-      const chain = makeChain({ data: null, error: null })
-      chain.maybeSingle = vi.fn(() => {
-        lecturas += 1
-        // 1ra lectura = por dni (no matchea). 2da = por email (sí matchea).
-        return Promise.resolve(lecturas === 1 ? { data: null, error: null } : { data: { id: 'user-2' }, error: null })
-      })
-      return chain
-    })
-
-    const resultado = await sincronizarEstadoCuentaPwa({ dni: '11111111', email: 'bruno@example.com', activo: true })
-
-    expect(resultado).toEqual({ synced: true })
-    expect(lecturas).toBe(2)
-  })
-
-  it('sin DNI y sin email, no intenta nada -- devuelve sin_cuenta_pwa sin tocar la red', async () => {
-    mockedFrom.mockImplementation((table) => {
-      throw new Error(`no debería consultar ${table} sin dni ni email`)
-    })
-
-    const resultado = await sincronizarEstadoCuentaPwa({ dni: null, email: null, activo: true })
-    expect(resultado).toEqual({ synced: false, reason: 'sin_cuenta_pwa' })
-  })
-
-  it('una excepción inesperada (no un error de Supabase, un throw real) se atrapa y no se propaga', async () => {
-    mockedFrom.mockImplementation(() => {
-      throw new Error('Falla de red simulada')
-    })
-
-    const resultado = await sincronizarEstadoCuentaPwa({ dni: '30111222', activo: true })
-    expect(resultado).toEqual({ synced: false, reason: 'error_supabase' })
+// Tanda ES-1 -- la baja eran dos pasos sueltos desde el navegador
+// (socios.activo y después profiles.active con sincronizarEstadoCuentaPwa,
+// que buscaba la cuenta por DNI o por EMAIL). Ahora es una sola función de la
+// base, admin_cambiar_estado_socio (utils/cambiarEstadoSocio.js), que busca la
+// cuenta solo por DNI. Si alguien vuelve a agregar el camino viejo, esto falla.
+describe('ES-1 -- la baja ya no escribe profiles desde creditosPwa.js', () => {
+  it('creditosPwa.js ya no exporta sincronizarEstadoCuentaPwa ni resolverUserId', () => {
+    expect(creditosPwa.sincronizarEstadoCuentaPwa).toBeUndefined()
+    expect(creditosPwa.resolverUserId).toBeUndefined()
   })
 })
 

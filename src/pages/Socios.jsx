@@ -16,7 +16,15 @@ import { estadoOperativoSocio, getSocioMetrics } from '../utils/socioMetrics'
 import { diasHastaVencimientoPlan } from '../utils/fechaPlan'
 import { formatearPlanes, planesDeVencimiento, PLANES_DISPONIBLES } from '../utils/planes'
 import { buscarCoincidenciaPorNombre } from '../utils/coincidenciaSocios'
-import { sincronizarEstadoCuentaPwa, resolverDisciplinaId } from '../utils/creditosPwa'
+import { resolverDisciplinaId } from '../utils/creditosPwa'
+import {
+  cambiarEstadoSocio,
+  errorCambioEstado,
+  errorRevisarBaja,
+  resumenCambioEstado,
+  revisarBaja,
+  textoConfirmarCambioEstado,
+} from '../utils/cambiarEstadoSocio'
 import {
   cargarDatosPwaDeSocios,
   cargarSociosConDatosPwa,
@@ -38,6 +46,7 @@ import NuevoSocioModal from '../components/NuevoSocioModal'
 import RegistrarPagoModal from '../components/RegistrarPagoModal'
 import WhatsAppModal from '../components/WhatsAppModal'
 import AvisoSinCuentaModal from '../components/AvisoSinCuentaModal'
+import AvisoEstadoSocio from '../components/AvisoEstadoSocio'
 import PendientesDeCargarAviso from '../components/PendientesDeCargarAviso'
 import { useAuth } from '../context/useAuth'
 
@@ -214,6 +223,8 @@ function Socios() {
   const [pendientes, setPendientes] = useState({ cargando: true, error: null, lista: [] })
   // T5 -- aviso de cobro/alta sin cuenta en la app (se cierra con "Entendido").
   const [avisoCuenta, setAvisoCuenta] = useState(null)
+  // ES-1 -- error (en rojo) o resumen de la baja / reactivación.
+  const [avisoEstado, setAvisoEstado] = useState(null)
 
   const cargarPendientes = async () => {
     try {
@@ -493,34 +504,51 @@ function Socios() {
     }
   }
 
+  // Tanda ES-1 -- baja y reactivación con UNA función de la base
+  // (admin_cambiar_estado_socio): ficha y cuenta de la app juntas, y la baja
+  // cancela las reservas de clases que no empezaron. Antes eran dos pasos
+  // sueltos (socios y después profiles, con la cuenta buscada por DNI o email).
+  // Antes de la baja se cuentan esas reservas para la confirmación: si esa
+  // lectura falla, no se da de baja. El resumen usa lo que devolvió la función.
+  const cambiandoEstado = useRef(false)
   const handleCambiarBaja = async (socio) => {
-    const nuevoActivo = socio.activo === false
-    const accion = nuevoActivo ? 'reactivar' : 'dar de baja a'
-    if (!window.confirm(`¿Confirmás ${accion} ${socio.nombre} ${socio.apellido}?`)) return
+    if (cambiandoEstado.current) return
+    cambiandoEstado.current = true
+    try {
+      const activo = socio.activo === false
+      let revision = null
+      if (!activo) {
+        try {
+          revision = await revisarBaja(socio)
+        } catch (err) {
+          console.error('Error al revisar las reservas antes de la baja:', err?.message ?? err)
+          setAvisoEstado({ tipo: 'error', ...errorRevisarBaja(socio) })
+          return
+        }
+      }
 
-    const { data, error: updateError } = await supabase
-      .from('socios')
-      .update({ activo: nuevoActivo })
-      .eq('id', socio.id)
-      .select()
+      if (!window.confirm(textoConfirmarCambioEstado(socio, { activo, revision }))) return
 
-    if (updateError || !data || data.length === 0) {
-      console.error(
-        'Error al cambiar el estado de baja del socio:',
-        updateError?.message ?? 'no se actualizó ninguna fila (revisá las políticas RLS)',
-      )
-      window.alert('No se pudo actualizar el estado del socio. Intentá nuevamente.')
-      return
+      let resultado
+      try {
+        resultado = await cambiarEstadoSocio(socio.id, activo)
+      } catch (err) {
+        console.error('Error en admin_cambiar_estado_socio:', err)
+        setAvisoEstado({ tipo: 'error', ...errorCambioEstado(err, { activo }) })
+        return
+      }
+
+      const resumen = resumenCambioEstado(resultado)
+      if (resumen.aviso) {
+        setAvisoEstado({ tipo: 'resumen', ...resumen.aviso })
+      } else {
+        setToastMessage(resumen.toast)
+        setTimeout(() => setToastMessage(null), 3000)
+      }
+      fetchSocios()
+    } finally {
+      cambiandoEstado.current = false
     }
-
-    const resultado = await sincronizarEstadoCuentaPwa({ dni: socio.dni, email: socio.email, activo: nuevoActivo })
-    let mensaje = nuevoActivo ? 'Socio reactivado' : 'Socio dado de baja'
-    if (!resultado.synced && resultado.reason !== 'sin_cuenta_pwa') {
-      mensaje += ' (no se pudo sincronizar el acceso en la app -- revisá la consola)'
-    }
-    setToastMessage(mensaje)
-    setTimeout(() => setToastMessage(null), 3000)
-    fetchSocios()
   }
 
   const handleAbrirRegistrarPago = (socio) => {
@@ -1047,6 +1075,8 @@ function Socios() {
       )}
 
       <AvisoSinCuentaModal aviso={avisoCuenta} onCerrar={() => setAvisoCuenta(null)} />
+
+      <AvisoEstadoSocio aviso={avisoEstado} onCerrar={() => setAvisoEstado(null)} />
 
       {toastMessage && <Toast message={toastMessage} />}
     </div>
